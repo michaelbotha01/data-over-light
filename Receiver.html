@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Data-over-Light Receiver</title>
+<style>
+  body,html { margin:0; height:100%; background:#111; color:#eee; font-family:system-ui; }
+  #ui { padding:16px; max-width:900px; margin:0 auto; }
+  fieldset { border:1px solid #444; padding:12px; margin:12px 0; }
+  label { display:block; margin:6px 0; }
+  input,button,select { width:100%; margin:6px 0; padding:8px; background:#1b1b1b; border:1px solid #333; color:#eee; }
+  #video { width:100%; max-height:40vh; background:#000; }
+  #canvas { display:none; }
+  #log { height:200px; overflow:auto; white-space:pre-wrap; }
+  .row { display:flex; gap:12px; }
+  .row > * { flex:1; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h2>Data-over-Light Receiver</h2>
+  <fieldset>
+    <div class="row">
+      <div>
+        <label>Camera</label>
+        <select id="cameraSelect"></select>
+      </div>
+      <div>
+        <label>Target FPS (sampling)</label>
+        <input id="targetFps" type="number" min="20" max="120" value="60"/>
+      </div>
+      <div>
+        <label>Expected symbol rate</label>
+        <input id="symbolRate" type="number" min="5" max="120" value="30"/>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Region size (%)</label>
+        <input id="regionPct" type="number" min="5" max="100" value="50"/>
+      </div>
+      <div>
+        <label>Auto threshold</label>
+        <select id="autoThreshold">
+          <option value="median" selected>Median</option>
+          <option value="mean">Mean</option>
+        </select>
+      </div>
+      <div>
+        <label>Edge debounce (ms)</label>
+        <input id="debounceMs" type="number" min="0" max="50" value="4"/>
+      </div>
+    </div>
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <div id="status">Idle</div>
+  </fieldset>
+  <video id="video" autoplay playsinline></video>
+  <canvas id="canvas"></canvas>
+
+  <fieldset>
+    <legend>Decoded output</legend>
+    <div class="mono" id="output"></div>
+  </fieldset>
+  <fieldset>
+    <legend>Debug log</legend>
+    <div id="log"></div>
+  </fieldset>
+</div>
+
+<script>
+(function(){
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  const logEl = document.getElementById('log');
+  const statusEl = document.getElementById('status');
+  const outputEl = document.getElementById('output');
+  const cameraSelect = document.getElementById('cameraSelect');
+
+  const log = (...a) => { logEl.textContent += a.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+  const setStatus = s => { statusEl.textContent = s; };
+
+  let stream = null;
+  let rafId = null;
+  let running = false;
+
+  // CRC-8 (poly 0x07)
+  function crc8(bytes) {
+    let crc = 0x00;
+    for (const b of bytes) {
+      crc ^= b;
+      for (let i=0;i<8;i++){
+        crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+      }
+    }
+    return crc & 0xFF;
+  }
+
+  // Utility to list cameras
+  async function listCameras(){
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === 'videoinput');
+    cameraSelect.innerHTML = '';
+    cams.forEach((c, i) => {
+      const opt = document.createElement('option');
+      opt.value = c.deviceId;
+      opt.textContent = c.label || `Camera ${i+1}`;
+      cameraSelect.appendChild(opt);
+    });
+  }
+
+  async function startCamera(deviceId){
+    if (stream) { stream.getTracks().forEach(t => t.stop()); }
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: deviceId ? { exact: deviceId } : undefined, frameRate: { ideal: 60 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+  }
+
+  // Adaptive threshold from a sliding window
+  function computeThreshold(series, mode='median'){
+    if (series.length === 0) return 0.5;
+    const arr = series.slice().sort((a,b)=>a-b);
+    if (mode === 'median') {
+      const mid = Math.floor(arr.length/2);
+      return arr.length % 2 ? arr[mid] : (arr[mid-1] + arr[mid]) / 2;
+    } else {
+      return arr.reduce((s,v)=>s+v,0)/arr.length;
+    }
+  }
+
+  // Manchester decode: from symbol levels (0=high,1=low) pairs → bits
+  function decodeManchesterPairs(pairs){
+    const bits = [];
+    for (let i=0;i<pairs.length;i+=2){
+      const a = pairs[i], b = pairs[i+1];
+      if (a === 0 && b === 1) bits.push(1);          // low→high
+      else if (a === 1 && b === 0) bits.push(0);     // high→low
+      else return { ok:false, error:'Invalid Manchester pair', index:i };
+    }
+    return { ok:true, bits };
+  }
+
+  // Convert bits to bytes (MSB-first)
+  function bitsToBytes(bits){
+    const bytes = [];
+    for (let i=0;i<bits.length; i+=8){
+      let b = 0;
+      for (let j=0;j<8;j++){
+        b = (b << 1) | (bits[i+j] || 0);
+      }
+      bytes.push(b);
+    }
+    return new Uint8Array(bytes);
+  }
+
+  // Find preamble: alternating sequence; returns start index of payload symbols
+  function findPreamble(symbols, minLen=80){
+    let run = 0, start = -1;
+    for (let i=1;i<symbols.length;i++){
+      if (symbols[i] !== symbols[i-1]) {
+        if (run === 0) start = i-1;
+        run++;
+        if (run >= minLen) return start + run + 8; // skip delimiter room
+      } else {
+        run = 0; start = -1;
+      }
+    }
+    return -1;
+  }
+
+  function toText(bytes) {
+    try { return new TextDecoder().decode(bytes); }
+    catch { return Array.from(bytes).map(b=>b.toString(16).padStart(2,'0')).join(' '); }
+  }
+
+  // Core sampling + decode loop
+  async function run(){
+    const targetFps = parseInt(document.getElementById('targetFps').value, 10);
+    const expectedSps = parseInt(document.getElementById('symbolRate').value, 10);
+    const regionPct = parseInt(document.getElementById('regionPct').value, 10) / 100;
+    const threshMode = document.getElementById('autoThreshold').value;
+    const debounceMs = parseInt(document.getElementById('debounceMs').value, 10);
+
+    const w = canvas.width, h = canvas.height;
+    const rw = Math.floor(w * regionPct), rh = Math.floor(h * regionPct);
+    const rx = Math.floor((w - rw)/2), ry = Math.floor((h - rh)/2);
+
+    let samples = [];             // recent brightness [0..1]
+    let symbols = [];             // inferred high/low
+    let lastEdgeTs = 0;
+    let threshold = 0.5;
+
+    let lastTick = performance.now();
+    const period = 1000/targetFps;
+
+    function tick(){
+      rafId = requestAnimationFrame(tick);
+      const now = performance.now();
+      if (now - lastTick < period) return;
+      lastTick = now;
+
+      ctx.drawImage(video, 0, 0, w, h);
+      const img = ctx.getImageData(rx, ry, rw, rh);
+      const data = img.data;
+      let sum = 0;
+      for (let i=0;i<data.length;i+=4){
+        sum += (data[i] + data[i+1] + data[i+2]) / 3;
+      }
+      const avg = sum / (data.length/4) / 255; // 0..1
+      samples.push(avg);
+      if (samples.length > 300) samples.shift();
+
+      // Update threshold from sliding window
+      threshold = computeThreshold(samples, threshMode);
+
+      // Convert brightness to symbol level (0=high,1=low)
+      const level = avg >= threshold ? 0 : 1;
+
+      // Edge debounce
+      if (symbols.length === 0 || level !== symbols[symbols.length-1]) {
+        if (now - lastEdgeTs >= debounceMs) {
+          symbols.push(level);
+          lastEdgeTs = now;
+        }
+      } else {
+        // maintain stable symbols to support fixed-rate resampling
+        symbols.push(level);
+      }
+
+      // Attempt decode once we have enough symbols
+      if (symbols.length > expectedSps * 5) {
+        const startIdx = findPreamble(symbols, Math.floor(expectedSps * 3.5));
+        if (startIdx !== -1) {
+          // Resample to pairs at expected symbol boundaries
+          const sps = expectedSps;
+          // Build pairs from the run-length sequence near start
+          const window = symbols.slice(startIdx, startIdx + sps * 20); // ~10 bits (Manchester pairs)
+          const pairs = [];
+          // Take consecutive symbols in twos
+          for (let i=0;i+1<window.length; i+=2) pairs.push(window[i], window[i+1]);
+
+          const dm = decodeManchesterPairs(pairs);
+          if (!dm.ok) { log('Manchester error:', dm.error, 'index', dm.index); return; }
+
+          // First byte = length
+          const allBytes = bitsToBytes(dm.bits);
+          const length = allBytes[0] ?? 0;
+          const needed = 1 + length + 1; // header + payload + crc
+          if (allBytes.length < needed) {
+            log('Not enough bytes yet:', allBytes.length, 'need', needed);
+            return;
+          }
+          const headerPayloadCrc = allBytes.slice(0, needed);
+          const crcCalc = crc8(headerPayloadCrc.slice(0, needed-1));
+          const crcRx = headerPayloadCrc[needed-1];
+
+          if (crcCalc !== crcRx) {
+            log('CRC mismatch:', crcCalc.toString(16), '!=', crcRx.toString(16));
+            return;
+          }
+
+          const payload = headerPayloadCrc.slice(1, 1+length);
+          const text = toText(payload);
+          outputEl.textContent = text;
+          setStatus('Decoded message');
+          log('Decoded length:', length, 'CRC OK. Text:', JSON.stringify(text));
+
+          // Reset buffer to look for next frame
+          symbols = [];
+          samples = [];
+        }
+      }
+    }
+
+    tick();
+  }
+
+  document.getElementById('startBtn').addEventListener('click', async ()=>{
+    try {
+      setStatus('Starting...');
+      await listCameras();
+      await startCamera(cameraSelect.value);
+      document.getElementById('startBtn').disabled = true;
+      document.getElementById('stopBtn').disabled = false;
+      setStatus('Listening...');
+      running = true;
+      run();
+    } catch (e) {
+      log('Start error:', e.message || e);
+      setStatus('Error');
+    }
+  });
+
+  document.getElementById('stopBtn').addEventListener('click', ()=>{
+    if (rafId) cancelAnimationFrame(rafId);
+    if (stream) stream.getTracks().forEach(t=>t.stop());
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('stopBtn').disabled = true;
+    setStatus('Stopped');
+  });
+
+  // Populate cameras on load
+  if (navigator.mediaDevices?.enumerateDevices) {
+    navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+      .then(() => listCameras())
+      .catch(()=> listCameras());
+  }
+})();
+</script>
+</body>
+</html>

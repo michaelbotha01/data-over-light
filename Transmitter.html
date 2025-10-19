@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Data-over-Light Transmitter</title>
+<style>
+  body,html { margin:0; height:100%; background:#111; color:#eee; font-family:system-ui; }
+  #panel { width:100vw; height:60vh; margin:0 auto; transition:background-color 0s; }
+  #ui { padding:16px; max-width:900px; margin:0 auto; }
+  fieldset { border:1px solid #444; padding:12px; margin:12px 0; }
+  label { display:block; margin:6px 0; }
+  input,button,textarea { width:100%; margin:6px 0; padding:8px; background:#1b1b1b; border:1px solid #333; color:#eee; }
+  .row { display:flex; gap:12px; }
+  .row > * { flex:1; }
+  #log { height:160px; overflow:auto; white-space:pre-wrap; }
+  #status { font-weight:600; }
+</style>
+</head>
+<body>
+  <div id="ui">
+    <h2>Data-over-Light Transmitter</h2>
+    <fieldset>
+      <label>Payload (text)</label>
+      <textarea id="payload" rows="4" placeholder="Type your message...">Hello, Cameron!</textarea>
+      <div class="row">
+        <div>
+          <label>Symbol rate (symbols/sec)</label>
+          <input id="symbolRate" type="number" step="1" min="5" max="120" value="30"/>
+        </div>
+        <div>
+          <label>Preamble length (symbols)</label>
+          <input id="preambleSymbols" type="number" step="10" min="40" max="400" value="120"/>
+        </div>
+        <div>
+          <label>Cycles per bit (Manchester)</label>
+          <input id="cyclesPerBit" type="number" step="1" min="2" max="2" value="2" disabled/>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>Light high color</label>
+          <input id="highColor" type="color" value="#ffffff"/>
+        </div>
+        <div>
+          <label>Light low color</label>
+          <input id="lowColor" type="color" value="#000000"/>
+        </div>
+      </div>
+      <button id="sendBtn">Send</button>
+      <div id="status">Idle</div>
+    </fieldset>
+    <fieldset>
+      <legend>Debug log</legend>
+      <div id="log"></div>
+    </fieldset>
+  </div>
+  <div id="panel" aria-label="light output area"></div>
+
+<script>
+(function(){
+  const panel = document.getElementById('panel');
+  const logEl = document.getElementById('log');
+  const statusEl = document.getElementById('status');
+
+  const log = (...a) => { logEl.textContent += a.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+  const setStatus = s => { statusEl.textContent = s; };
+
+  // CRC-8 (polynomial 0x07, initial 0x00)
+  function crc8(bytes) {
+    let crc = 0x00;
+    for (const b of bytes) {
+      crc ^= b;
+      for (let i=0;i<8;i++){
+        crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+      }
+    }
+    return crc & 0xFF;
+  }
+
+  // Manchester encode a bit: 0 -> [H,L], 1 -> [L,H]
+  function manchesterBit(bit) {
+    return bit ? [0,1] : [1,0];
+  }
+
+  function bytesToBits(bytes) {
+    const bits = [];
+    for (const b of bytes) {
+      for (let i=7;i>=0;i--) {
+        bits.push((b >> i) & 1);
+      }
+    }
+    return bits;
+  }
+
+  function textToBytes(str) {
+    return new TextEncoder().encode(str);
+  }
+
+  function frameBytes(payloadBytes) {
+    const len = payloadBytes.length;
+    const header = new Uint8Array([len & 0xFF]); // 1-byte length (0–255)
+    const framed = new Uint8Array(header.length + payloadBytes.length + 1);
+    framed.set(header, 0);
+    framed.set(payloadBytes, header.length);
+    framed[framed.length-1] = crc8(framed.slice(0, framed.length-1));
+    return framed;
+  }
+
+  function buildSymbols(bitStream, preambleSymbols) {
+    const symbols = [];
+    // Preamble: alternating HLHLHL...
+    for (let i=0;i<preambleSymbols;i++) symbols.push(i % 2); // 1=low, 0=high (we'll map later)
+    // Start delimiter: 8x high to low step for stabilization
+    for (let i=0;i<8;i++) symbols.push((i%2) ? 1 : 0);
+    // Manchester payload
+    for (const bit of bitStream) {
+      const pair = manchesterBit(bit);
+      // map to symbols: 0 -> high, 1 -> low
+      symbols.push(pair[0] ? 1 : 0);
+      symbols.push(pair[1] ? 1 : 0);
+    }
+    // Trailer: 32 low symbols
+    for (let i=0;i<32;i++) symbols.push(1);
+    return symbols;
+  }
+
+  function sendSymbols(symbols, symbolRate, highColor, lowColor){
+    const periodMs = 1000 / symbolRate;
+    return new Promise(resolve => {
+      let i = 0;
+      setStatus(`Transmitting... ${symbolRate} sps`);
+      const tick = () => {
+        const s = symbols[i];
+        panel.style.backgroundColor = s === 0 ? highColor : lowColor;
+        i++;
+        if (i < symbols.length) {
+          setTimeout(tick, periodMs);
+        } else {
+          setStatus('Done');
+          panel.style.backgroundColor = '#111';
+          resolve();
+        }
+      };
+      tick();
+    });
+  }
+
+  document.getElementById('sendBtn').addEventListener('click', async () => {
+    const payloadText = document.getElementById('payload').value;
+    const symbolRate = parseInt(document.getElementById('symbolRate').value, 10);
+    const preambleSymbols = parseInt(document.getElementById('preambleSymbols').value, 10);
+    const highColor = document.getElementById('highColor').value;
+    const lowColor = document.getElementById('lowColor').value;
+
+    log('---');
+    log('Payload:', JSON.stringify(payloadText));
+    if (payloadText.length === 0) { log('No payload.'); return; }
+
+    const payloadBytes = textToBytes(payloadText);
+    const framed = frameBytes(payloadBytes);
+    const bits = bytesToBits(framed);
+    const symbols = buildSymbols(bits, preambleSymbols);
+
+    log('Length:', framed.length, 'CRC:', framed[framed.length-1].toString(16).padStart(2,'0'));
+    log('Symbols:', symbols.length, 'Rate:', symbolRate, 'Duration(s):', (symbols.length / symbolRate).toFixed(2));
+
+    await sendSymbols(symbols, symbolRate, highColor, lowColor);
+  });
+})();
+</script>
+</body>
+</html>
